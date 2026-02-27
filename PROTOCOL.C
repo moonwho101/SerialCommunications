@@ -26,6 +26,45 @@
 #define TIMED_OUT 3
 #define BAD_BLOCK 5
 #define CRC_ERROR 7
+#ifndef ZMODEM
+#define ZMODEM 5
+#endif
+
+/* Zmodem framing constants */
+#define ZPAD        0x2a
+#define ZDLE        0x18
+#define ZBIN        0x41
+#define ZHEX        0x42
+#define ZBIN32      0x43
+#define ZCRCE       0x68
+#define ZCRCG       0x69
+#define ZCRCQ       0x6a
+#define ZCRCW       0x6b
+#define ZRUB0       0x6c
+#define ZRUB1       0x6d
+
+/* Zmodem frame types */
+#define ZRQINIT     0
+#define ZRINIT      1
+#define ZSINIT      2
+#define ZACK        3
+#define ZFILE       4
+#define ZSKIP       5
+#define ZNAK        6
+#define ZABORT      7
+#define ZFIN        8
+#define ZRPOS       9
+#define ZDATA       10
+#define ZEOF        11
+#define ZFERR       12
+#define ZCRC        13
+#define ZCHALLENGE  14
+#define ZCOMPL      15
+#define ZCAN        16
+#define ZCOMMAND    18
+
+#define ZMODEM_ABORT 0x200
+#define ZMODEM_DATALEN 1024
 
 /* calculate elapsed time */
 #define elapsed ((clock() - start) / CLK_TCK)
@@ -174,6 +213,605 @@ static void parse(char *p, char *f)
 		p++;
 	}
 }
+	/* ZMODEM helper routines */
+	static void z_strip_path(const char *src, char *dest, size_t max)
+	{
+		const char *cut, *tmp;
+
+		if (dest == NULL || max == 0)
+			return;
+		if (src == NULL) {
+			*dest = 0;
+			return;
+		}
+		cut = src;
+		tmp = strrchr(src, '\\');
+		if (tmp != NULL)
+			cut = tmp + 1;
+		tmp = strrchr(src, '/');
+		if (tmp != NULL && tmp > cut)
+			cut = tmp + 1;
+		tmp = strrchr(src, ':');
+		if (tmp != NULL && tmp > cut)
+			cut = tmp + 1;
+		strncpy(dest, cut, max - 1);
+		dest[max - 1] = 0;
+	}
+
+	static unsigned long z_file_modtime(FILE *file)
+	{
+		struct tm t;
+		time_t ts;
+	#ifdef __TURBOC__
+		struct ftime ft;
+	#else
+		unsigned fd, ft;
+	#endif
+
+		if (file == NULL)
+			return 0L;
+	#ifdef __TURBOC__
+		getftime(fileno(file), &ft);
+		t.tm_year = ft.ft_year + 80;
+		t.tm_mon = ft.ft_month - 1;
+		t.tm_mday = ft.ft_day;
+		t.tm_hour = ft.ft_hour;
+		t.tm_min = ft.ft_min;
+		t.tm_sec = ft.ft_tsec * 2;
+	#else
+		_dos_getftime(fileno(file), &fd, &ft);
+		t.tm_year = (fd >> 9) + 80;
+		t.tm_mon = ((fd >> 5) & 0xf) - 1;
+		t.tm_mday = fd & 0x1f;
+		t.tm_hour = ft >> 11;
+		t.tm_min = (ft >> 5) & 0x3f;
+		t.tm_sec = (ft & 0x1f) * 2;
+	#endif
+		t.tm_isdst = FALSE;
+		putenv("TZ=GMT0GMT");
+		tzset();
+		ts = mktime(&t);
+		if (ts == (time_t)-1)
+			return 0L;
+		return (unsigned long)ts;
+	}
+
+	static size_t z_build_file_info(const char *fname, long length, unsigned long modtime, unsigned char *out)
+	{
+		char name[260];
+		char meta[80];
+		size_t len;
+
+		if (out == NULL)
+			return 0;
+		z_strip_path(fname, name, sizeof(name));
+		len = strlen(name);
+		memcpy(out, name, len);
+		out[len++] = 0;
+		sprintf(meta, "%ld %lo 0 0 0 0", length, modtime);
+		strcpy((char *)out + len, meta);
+		len += strlen(meta) + 1;
+		out[len++] = 0;
+		return len;
+	}
+
+	static void z_parse_file_info(unsigned char *data, size_t len, char *name, size_t namesz, long *length, unsigned long *modtime)
+	{
+		size_t first;
+		char *meta;
+
+		if (name == NULL || length == NULL || modtime == NULL)
+			return;
+		if (data == NULL || len == 0) {
+			*name = 0;
+			*length = 0L;
+			*modtime = 0L;
+			return;
+		}
+		first = strlen((char *)data);
+		strncpy(name, (char *)data, namesz - 1);
+		name[namesz - 1] = 0;
+		if (first + 1 >= len) {
+			*length = 0L;
+			*modtime = 0L;
+			return;
+		}
+		meta = (char *)data + first + 1;
+		if (meta >= (char *)data + len || *meta == 0) {
+			*length = 0L;
+			*modtime = 0L;
+			return;
+		}
+		sscanf(meta, "%ld%lo", length, modtime);
+	}
+
+	static void z_apply_modtime(const char *path, unsigned long modtime)
+	{
+		FILE *fp;
+		time_t stamp;
+		struct tm *t;
+	#ifdef __TURBOC__
+		struct ftime ft;
+	#else
+		unsigned fd, ft;
+	#endif
+
+		if (path == NULL || !modtime)
+			return;
+		if ((fp = fopen(path, "rb")) == NULL)
+			return;
+		stamp = (time_t)modtime;
+		putenv("TZ=GMT0GMT");
+		tzset();
+		t = localtime(&stamp);
+		if (t == NULL) {
+			fclose(fp);
+			return;
+		}
+	#ifdef __TURBOC__
+		ft.ft_year = t->tm_year - 80;
+		ft.ft_month = t->tm_mon + 1;
+		ft.ft_day = t->tm_mday;
+		ft.ft_hour = t->tm_hour;
+		ft.ft_min = t->tm_min;
+		ft.ft_tsec = t->tm_sec / 2;
+		setftime(fileno(fp), &ft);
+	#else
+		fd = (t->tm_year - 80) << 9;
+		fd |= (t->tm_mon + 1) << 5;
+		fd |= t->tm_mday;
+		ft = t->tm_hour << 11;
+		ft |= t->tm_min << 5;
+		ft |= t->tm_sec / 2;
+		_dos_setftime(fileno(fp), fd, ft);
+	#endif
+		fclose(fp);
+	}
+
+	static void z_flush_input(void)
+	{
+		while (in_ready())
+			get_serial();
+	}
+
+	static void zput_escaped(int c)
+	{
+		c &= 0xff;
+		if (c == ZDLE || c == ZPAD || c == XON || c == XOFF || c == (XON | 0x80) ||
+			c == (XOFF | 0x80) || c == 0x10 || c == 0x90 || c == 0x91) {
+			put_serial(ZDLE);
+			c ^= 0x40;
+		}
+		put_serial(c);
+	}
+
+	static void zsend_header_byte(int c, unsigned short *crc)
+	{
+		zput_escaped(c);
+		*crc = updcrc(c, *crc);
+	}
+
+	static void zsend_bin_header(int type, unsigned long param)
+	{
+		unsigned short crc = 0;
+		int i;
+
+		put_serial(ZPAD);
+		put_serial(ZPAD);
+		put_serial(ZDLE);
+		put_serial(ZBIN);
+		zsend_header_byte(type, &crc);
+		for (i = 0; i < 4; i++)
+			zsend_header_byte((int)((param >> (i * 8)) & 0xff), &crc);
+		zput_escaped((crc >> 8) & 0xff);
+		zput_escaped(crc & 0xff);
+	}
+
+	static int zget_header_byte(int timeout, unsigned short *crc)
+	{
+		int c;
+
+		while (TRUE) {
+			c = timed_get(timeout);
+			if (c == -1)
+				return -1;
+			if (c == ZDLE) {
+				c = timed_get(timeout);
+				if (c == -1)
+					return -1;
+				if (c == ZDLE)
+					continue;
+				if ((c & 0x60) == 0x40)
+					c ^= 0x40;
+			}
+			if (crc != NULL)
+				*crc = updcrc(c, *crc);
+			return c;
+		}
+	}
+
+	static int zreceive_bin_header(int *type, unsigned long *param, int timeout)
+	{
+		int c, i, hi, lo;
+		unsigned short crc;
+		unsigned long value;
+		clock_t start;
+
+		start = clock();
+		while (TRUE) {
+			c = timed_get(1);
+			if (c == -1) {
+				if (elapsed >= timeout)
+					return TIMED_OUT;
+				continue;
+			}
+			if (c != ZPAD)
+				continue;
+			if ((c = timed_get(1)) != ZPAD)
+				continue;
+			if ((c = timed_get(1)) != ZDLE)
+				continue;
+			if ((c = timed_get(1)) == -1)
+				return TIMED_OUT;
+			if (c != ZBIN)
+				continue;
+			crc = 0;
+			if ((c = zget_header_byte(timeout, &crc)) == -1)
+				return TIMED_OUT;
+			*type = c;
+			value = 0;
+			for (i = 0; i < 4; i++) {
+				if ((c = zget_header_byte(timeout, &crc)) == -1)
+					return TIMED_OUT;
+				value |= ((unsigned long)c) << (i * 8);
+			}
+			if ((hi = zget_header_byte(timeout, NULL)) == -1)
+				return TIMED_OUT;
+			if ((lo = zget_header_byte(timeout, NULL)) == -1)
+				return TIMED_OUT;
+			if (((unsigned short)hi << 8) + (unsigned short)lo != crc)
+				return CRC_ERROR;
+			if (param != NULL)
+				*param = value;
+			return TRUE;
+		}
+	}
+
+	static int zget_zdle_char(int timeout, int *special)
+	{
+		int c;
+
+		if (special != NULL)
+			*special = 0;
+		while (TRUE) {
+			c = timed_get(timeout);
+			if (c == -1)
+				return -1;
+			if (c != ZDLE)
+				return c;
+			c = timed_get(timeout);
+			if (c == -1)
+				return -1;
+			if (c == ZDLE)
+				continue;
+			if (c == ZCRCE || c == ZCRCG || c == ZCRCQ || c == ZCRCW ||
+				c == ZRUB0 || c == ZRUB1) {
+				if (special != NULL) {
+					*special = c;
+					return 0;
+				}
+				return c;
+			}
+			if ((c & 0x60) == 0x40)
+				return c ^ 0x40;
+			return c;
+		}
+	}
+
+	static void zsend_data_packet(const unsigned char *data, unsigned int len, int frame_end)
+	{
+		unsigned short crc = 0;
+		unsigned int i;
+
+		for (i = 0; i < len; i++) {
+			zput_escaped(data[i]);
+			crc = updcrc(data[i], crc);
+		}
+		put_serial(ZDLE);
+		put_serial(frame_end);
+		crc = updcrc(frame_end, crc);
+		zput_escaped((crc >> 8) & 0xff);
+		zput_escaped(crc & 0xff);
+		if (frame_end == ZCRCW)
+			put_serial(XON);
+	}
+
+	static int zreceive_data_packet(unsigned char *data, unsigned int max_len, unsigned int *out_len, int *frame_end, int timeout)
+	{
+		unsigned short crc = 0;
+		unsigned int index = 0;
+		int special = 0;
+		int c, hi, lo;
+
+		if (data == NULL || out_len == NULL || frame_end == NULL)
+			return FALSE;
+		while (TRUE) {
+			c = zget_zdle_char(timeout, &special);
+			if (c == -1)
+				return TIMED_OUT;
+			if (special) {
+				if (special == ZRUB0 || special == ZRUB1)
+					continue;
+				*frame_end = special;
+				crc = updcrc(special, crc);
+				if ((hi = zget_zdle_char(timeout, NULL)) == -1)
+					return TIMED_OUT;
+				if ((lo = zget_zdle_char(timeout, NULL)) == -1)
+					return TIMED_OUT;
+				if (((unsigned short)hi << 8) + (unsigned short)lo != crc)
+					return CRC_ERROR;
+				*out_len = index;
+				return TRUE;
+			}
+			crc = updcrc(c, crc);
+			if (index < max_len)
+				data[index++] = (unsigned char)c;
+			else
+				return BAD_BLOCK;
+		}
+	}
+
+	static int zmodem_xmit(int (*error_handler)(int c, long p, char *s), char *files[])
+	{
+		int obits, oparity, ostop, oxon;
+		int result = FALSE;
+		int type, status;
+		unsigned long value;
+		char *fname;
+		int nfiles = 0;
+		FILE *file = NULL;
+		long total_length, sent;
+		unsigned long modtime;
+		size_t header_len;
+		size_t chunk;
+
+		obits = get_bits();
+		oparity = get_parity();
+		ostop = get_stopbits();
+		oxon = get_tx_xon();
+		set_data_format(8, NO_PARITY, 1);
+		set_tx_xon(FALSE);
+		z_flush_input();
+		{
+			clock_t start = clock();
+			while (TRUE) {
+				status = zreceive_bin_header(&type, &value, 5);
+				if (status == TRUE && type == ZRINIT)
+					break;
+				if (status == TIMED_OUT) {
+					if (elapsed >= 60)
+						goto done;
+					continue;
+				}
+			}
+		}
+		while ((fname = files[nfiles++]) != NULL) {
+			if ((file = fopen(fname, "rb")) == NULL) {
+				abort_transfer();
+				goto done;
+			}
+			fseek(file, 0L, SEEK_END);
+			total_length = ftell(file);
+			fseek(file, 0L, SEEK_SET);
+			modtime = z_file_modtime(file);
+			header_len = z_build_file_info(fname, total_length, modtime, buffer);
+			if (!(*error_handler)(SENDING, total_length, fname)) {
+				abort_transfer();
+				fclose(file);
+				file = NULL;
+				goto done;
+			}
+			zsend_bin_header(ZFILE, 0L);
+			zsend_data_packet(buffer, (unsigned int)header_len, ZCRCW);
+			status = zreceive_bin_header(&type, &value, 30);
+			if (status != TRUE) {
+				abort_transfer();
+				fclose(file);
+				file = NULL;
+				goto done;
+			}
+			if (type == ZRPOS)
+				fseek(file, value, SEEK_SET);
+			else if (type != ZRINIT && type != ZACK) {
+				abort_transfer();
+				fclose(file);
+				file = NULL;
+				goto done;
+			}
+			sent = ftell(file);
+			while (TRUE) {
+				chunk = fread(buffer, 1, ZMODEM_DATALEN, file);
+				if (!chunk)
+					break;
+				zsend_bin_header(ZDATA, (unsigned long)sent);
+				zsend_data_packet(buffer, (unsigned int)chunk, ZCRCW);
+				status = zreceive_bin_header(&type, &value, 30);
+				if (status != TRUE) {
+					abort_transfer();
+					fclose(file);
+					file = NULL;
+					goto done;
+				}
+				if (type == ZACK) {
+					sent = (long)value;
+					if (!(*error_handler)(SENT, sent, "ZMODEM block acknowledged")) {
+						abort_transfer();
+						fclose(file);
+						file = NULL;
+						goto done;
+					}
+				}
+				else if (type == ZRPOS) {
+					sent = (long)value;
+					fseek(file, value, SEEK_SET);
+				}
+				else if (type == ZNAK) {
+					fseek(file, sent, SEEK_SET);
+				}
+				else if (type == ZSKIP) {
+					break;
+				}
+				else {
+					abort_transfer();
+					fclose(file);
+					file = NULL;
+					goto done;
+				}
+			}
+			if (file != NULL) {
+				zsend_bin_header(ZEOF, (unsigned long)sent);
+				status = zreceive_bin_header(&type, &value, 30);
+				if (status != TRUE || type != ZRINIT) {
+					abort_transfer();
+					fclose(file);
+					file = NULL;
+					goto done;
+				}
+				fclose(file);
+				file = NULL;
+				(*error_handler)(COMPLETE, sent, "Transfer Successfully Completed");
+			}
+		}
+		zsend_bin_header(ZFIN, 0L);
+		status = zreceive_bin_header(&type, &value, 10);
+		if (status == TRUE && type == ZFIN) {
+			put_serial('O');
+			put_serial('O');
+		}
+		result = TRUE;
+	done:
+		if (file != NULL)
+			fclose(file);
+		set_data_format(obits, oparity, ostop);
+		set_tx_xon(oxon);
+		return result;
+	}
+
+	static int zmodem_recv(int (*error_handler)(int c, long p, char *s), char *path)
+	{
+		int obits, oparity, ostop, oxon;
+		int result = FALSE;
+		int type, status;
+		unsigned long value;
+		FILE *file = NULL;
+		unsigned int out_len;
+		int frame_end;
+		char filename[260];
+		char fullpath[260];
+		long expected = 0L;
+		unsigned long modtime = 0L;
+		long received = 0L;
+
+		obits = get_bits();
+		oparity = get_parity();
+		ostop = get_stopbits();
+		oxon = get_tx_xon();
+		set_data_format(8, NO_PARITY, 1);
+		set_tx_xon(FALSE);
+		z_flush_input();
+		zsend_bin_header(ZRQINIT, 0L);
+		while (TRUE) {
+			status = zreceive_bin_header(&type, &value, 60);
+			if (status != TRUE) {
+				if (status == TIMED_OUT) {
+					zsend_bin_header(ZRQINIT, 0L);
+					continue;
+				}
+				goto done;
+			}
+			switch (type) {
+				case ZFILE:
+					status = zreceive_data_packet(buffer, sizeof(buffer), &out_len, &frame_end, 30);
+					if (status != TRUE) {
+						zsend_bin_header(ZNAK, 0L);
+						break;
+					}
+					z_parse_file_info(buffer, out_len, filename, sizeof(filename), &expected, &modtime);
+					if (path != NULL && *path)
+						sprintf(fullpath, "%s\\%s", path, filename);
+					else
+						strcpy(fullpath, filename);
+					if ((file = fopen(fullpath, "wb")) == NULL) {
+						zsend_bin_header(ZSKIP, 0L);
+						break;
+					}
+					received = 0L;
+					if (!(*error_handler)(RECEIVING, expected, fullpath)) {
+						abort_transfer();
+						fclose(file);
+						file = NULL;
+						goto done;
+					}
+					zsend_bin_header(ZRINIT, 0L);
+					break;
+				case ZDATA:
+					if (file == NULL) {
+						zsend_bin_header(ZRINIT, 0L);
+						break;
+					}
+					if ((long)value != received) {
+						received = (long)value;
+						fseek(file, value, SEEK_SET);
+					}
+					status = zreceive_data_packet(buffer, sizeof(buffer), &out_len, &frame_end, 30);
+					if (status != TRUE) {
+						zsend_bin_header(ZRPOS, (unsigned long)received);
+						break;
+					}
+					fwrite(buffer, 1, out_len, file);
+					received += out_len;
+					if (!(*error_handler)(RECEIVED, received, "ZMODEM data received")) {
+						abort_transfer();
+						fclose(file);
+						file = NULL;
+						goto done;
+					}
+					zsend_bin_header(ZACK, (unsigned long)received);
+					break;
+				case ZEOF:
+					if (file != NULL) {
+						fclose(file);
+						file = NULL;
+						(*error_handler)(COMPLETE, received, "Transfer Successfully Completed");
+						z_apply_modtime(fullpath, modtime);
+					}
+					zsend_bin_header(ZRINIT, 0L);
+					break;
+				case ZFIN:
+					zsend_bin_header(ZFIN, 0L);
+					put_serial('O');
+					put_serial('O');
+					result = TRUE;
+					goto done;
+				case ZSKIP:
+				case ZABORT:
+					if (file != NULL) {
+						fclose(file);
+						file = NULL;
+					}
+					break;
+				default:
+					zsend_bin_header(ZNAK, value);
+					break;
+			}
+		}
+	done:
+		if (file != NULL)
+			fclose(file);
+		set_data_format(obits, oparity, ostop);
+		set_tx_xon(oxon);
+		return result;
+	}
 
 /* file transmit routine */
 int xmit_file(int xtype, int (*error_handler)(int c, long p, char *s), char *files[])
@@ -186,6 +824,9 @@ int xmit_file(int xtype, int (*error_handler)(int c, long p, char *s), char *fil
 	char *fname;
 	FILE *file;
 	char path[13];
+
+	if (xtype == ZMODEM)
+		return zmodem_xmit(error_handler, files);
 
 	switch (xtype) {					/* set block size and batch flag */
 		case XMODEM:
@@ -666,6 +1307,9 @@ int recv_file(int xtype, int(*error_handler)(int c, long p, char *s), char *path
 	unsigned fd, ft;
 	#endif
 	struct tm *t;
+
+	if (xtype == ZMODEM)
+		return zmodem_recv(error_handler, path);
 
 	/* set batch flag */
 	switch (xtype) {
